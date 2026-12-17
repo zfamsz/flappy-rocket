@@ -1,0 +1,261 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Flappy Rocket</title>
+<style>
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#071426;color:#eaf4ff;display:flex;flex-direction:column;align-items:center;min-height:100dvh}
+  header{width:min(480px,100%);display:flex;justify-content:space-between;align-items:center;padding:12px 16px 4px;gap:8px}
+  h1{font-size:20px;margin:0}
+  .btns{display:flex;gap:8px}
+  button{font:inherit;border:0;border-radius:999px;padding:8px 14px;background:#2ea6ff;color:#04101f;font-weight:700;cursor:pointer}
+  button.ghost{background:#12314f;color:#cfe9ff}
+  #hud{width:min(480px,100%);display:flex;gap:8px;padding:8px 16px;font-size:14px}
+  #hud div{flex:1;background:#0d2138;border-radius:12px;padding:8px;text-align:center}
+  #hud b{display:block;font-size:18px}
+  #wrap{position:relative;width:min(480px,100%);flex:1;display:flex;padding:0 12px}
+  canvas{width:100%;height:100%;min-height:420px;max-height:calc(100dvh - 190px);display:block;touch-action:none;background:linear-gradient(#0a2a4d,#071426 75%);border-radius:14px}
+  #overlay{position:absolute;inset:0 12px;display:flex;flex-direction:column;gap:12px;align-items:center;justify-content:center;text-align:center;padding:24px;background:rgba(4,16,31,.72);border-radius:14px}
+  #overlay p{margin:0;max-width:330px;line-height:1.5;color:#cfe9ff}
+  .hidden{display:none!important}
+  footer{padding:8px 16px 14px;font-size:12px;color:#8fb6d9;text-align:center}
+</style>
+</head>
+<body>
+<header>
+  <h1>🚀 Flappy Rocket</h1>
+  <div class="btns">
+    <button id="mute" class="ghost" type="button" aria-label="Suara">🔊</button>
+    <button id="lang" class="ghost" type="button">EN</button>
+  </div>
+</header>
+<div id="hud">
+  <div><span data-i="score">Skor</span><b id="score">0</b></div>
+  <div><span data-i="best">Terbaik</span><b id="best">0</b></div>
+</div>
+<div id="wrap">
+  <canvas id="game" width="420" height="560"></canvas>
+  <div id="overlay">
+    <h2 id="ovTitle">Terbang, jangan nabrak pipa!</h2>
+    <p id="ovText">Ketuk layar, klik, atau tekan spasi buat roket naik. Lewati celah pipa buat dapat skor.</p>
+    <button id="start" type="button">Mulai</button>
+  </div>
+</div>
+<footer id="foot">by zfamsz</footer>
+<script>
+"use strict";
+const T = {
+  id:{score:"Skor",best:"Terbaik",title:"Terbang, jangan nabrak pipa!",
+      text:"Ketuk layar, klik, atau tekan spasi buat roket naik. Lewati celah pipa buat dapat skor.",
+      start:"Mulai",again:"Main lagi",over:"Roketnya nabrak!",
+      foot:"by zfamsz",
+      final:s=>"Skor akhir kamu "+s+"."},
+  en:{score:"Score",best:"Best",title:"Fly, do not hit the pipes!",
+      text:"Tap the screen, click, or press space to make the rocket rise. Pass through the pipe gaps to score.",
+      start:"Start",again:"Play again",over:"The rocket crashed!",
+      foot:"by zfamsz",
+      final:s=>"Your final score is "+s+"."}
+};
+let lang = localStorage.getItem("fr-lang") || "id";
+let muted = localStorage.getItem("fr-muted") === "1";
+const $ = id => document.getElementById(id);
+const cv = $("game"), ctx = cv.getContext("2d");
+let W = 420, H = 560;
+function resize(){
+  const r = cv.getBoundingClientRect();
+  W = Math.max(300, Math.round(r.width)); H = Math.max(420, Math.round(r.height));
+  cv.width = W; cv.height = H;
+}
+addEventListener("resize", () => { resize(); draw(); });
+
+// --- Suara WebAudio (tanpa file eksternal) ---
+let AC = null;
+function audio(){
+  if(!AC){ try{ AC = new (window.AudioContext || window.webkitAudioContext)(); }catch(e){} }
+  if(AC && AC.state === "suspended") AC.resume();
+  return AC;
+}
+function tone(freq, dur, type, vol, slideTo, delay){
+  if(muted) return;
+  const ac = audio(); if(!ac) return;
+  const t0 = ac.currentTime + (delay || 0);
+  const o = ac.createOscillator(), g = ac.createGain();
+  o.type = type || "sine";
+  o.frequency.setValueAtTime(freq, t0);
+  if(slideTo) o.frequency.exponentialRampToValueAtTime(Math.max(30, slideTo), t0 + dur);
+  g.gain.setValueAtTime(vol || 0.12, t0);
+  g.gain.exponentialRampToValueAtTime(0.001, t0 + dur);
+  o.connect(g); g.connect(ac.destination);
+  o.start(t0); o.stop(t0 + dur + 0.02);
+}
+const sfx = {
+  flap(){ tone(520, 0.14, "sine", 0.10, 880); },
+  score(){ tone(880, 0.10, "triangle", 0.14); tone(1318, 0.16, "triangle", 0.14, null, 0.09); },
+  crash(){ tone(220, 0.45, "sawtooth", 0.16, 55); tone(110, 0.5, "square", 0.08, 40, 0.05); },
+  start(){ tone(440, 0.10, "triangle", 0.12); tone(660, 0.12, "triangle", 0.12, null, 0.09); }
+};
+
+const S = {playing:false, score:0, y:0, vy:0, pipes:[], last:0, spawn:0, rot:0, dead:false};
+let best = +(localStorage.getItem("fr-best") || 0);
+const RX = () => Math.round(W * 0.30);
+const RR = 17, GAP = 148, PIPE_W = 68;
+
+function applyLang(){
+  document.documentElement.lang = lang;
+  document.querySelectorAll("[data-i]").forEach(el => el.textContent = T[lang][el.dataset.i]);
+  $("lang").textContent = lang === "id" ? "EN" : "ID";
+  $("mute").textContent = muted ? "🔇" : "🔊";
+  $("foot").textContent = T[lang].foot;
+  if(!S.playing){
+    $("ovTitle").textContent = S.dead ? T[lang].over : T[lang].title;
+    $("ovText").textContent = S.dead ? T[lang].final(S.score) : T[lang].text;
+    $("start").textContent = S.dead ? T[lang].again : T[lang].start;
+  }
+  drawHud();
+}
+function drawHud(){
+  $("score").textContent = S.score;
+  $("best").textContent = best;
+}
+function spawnPipe(){
+  const margin = 70;
+  const gapY = margin + Math.random() * (H - margin*2 - GAP);
+  S.pipes.push({x: W + 10, gapY, passed:false});
+}
+function start(){
+  resize();
+  S.playing = true; S.dead = false; S.score = 0;
+  S.y = H/2; S.vy = 0; S.pipes = []; S.spawn = 0.9; S.rot = 0;
+  $("overlay").classList.add("hidden");
+  S.last = performance.now();
+  sfx.start();
+  drawHud();
+  requestAnimationFrame(loop);
+}
+function finish(){
+  S.playing = false; S.dead = true;
+  if(S.score > best){ best = S.score; localStorage.setItem("fr-best", best); }
+  sfx.crash();
+  $("ovTitle").textContent = T[lang].over;
+  $("ovText").textContent = T[lang].final(S.score);
+  $("start").textContent = T[lang].again;
+  $("overlay").classList.remove("hidden");
+  drawHud(); draw();
+}
+function flap(){
+  if(!S.playing) return;
+  S.vy = -390;
+  sfx.flap();
+}
+function loop(now){
+  if(!S.playing) return;
+  const dt = Math.min(0.033, (now - S.last)/1000); S.last = now;
+  S.vy += 1150 * dt;
+  S.y += S.vy * dt;
+  S.rot = Math.max(-0.45, Math.min(1.15, S.vy / 620));
+  const speed = 168 + Math.min(70, S.score * 4);
+  S.spawn -= dt;
+  if(S.spawn <= 0){ spawnPipe(); S.spawn = Math.max(1.05, 1.45 - S.score*0.015); }
+  const rx = RX();
+  for(const p of S.pipes){
+    p.x -= speed * dt;
+    if(!p.passed && p.x + PIPE_W < rx - RR){
+      p.passed = true; S.score++; sfx.score(); drawHud();
+    }
+    const inX = rx + RR > p.x && rx - RR < p.x + PIPE_W;
+    const inGap = S.y - RR > p.gapY && S.y + RR < p.gapY + GAP;
+    if(inX && !inGap){ finish(); return; }
+  }
+  S.pipes = S.pipes.filter(p => p.x > -PIPE_W - 10);
+  if(S.y + RR >= H || S.y - RR <= 0){ S.y = Math.max(RR, Math.min(H-RR, S.y)); finish(); return; }
+  draw();
+  requestAnimationFrame(loop);
+}
+function drawPipe(x, y, h, flip){
+  if(h <= 0) return;
+  const g = ctx.createLinearGradient(x, 0, x + PIPE_W, 0);
+  g.addColorStop(0, "#1e7a46"); g.addColorStop(0.45, "#35c759"); g.addColorStop(1, "#166b3a");
+  ctx.fillStyle = g;
+  ctx.fillRect(x, y, PIPE_W, h);
+  const lipH = 26, lipY = flip ? y : y + h - lipH;
+  ctx.fillRect(x - 4, lipY, PIPE_W + 8, lipH);
+  ctx.strokeStyle = "rgba(4,32,18,.55)"; ctx.lineWidth = 2;
+  ctx.strokeRect(x - 4, lipY, PIPE_W + 8, lipH);
+}
+function drawRocket(x, y, rot){
+  ctx.save();
+  ctx.translate(x, y); ctx.rotate(rot);
+  // api roket
+  const flick = 12 + Math.random()*10;
+  ctx.fillStyle = "#ffb020";
+  ctx.beginPath(); ctx.moveTo(-16, -6); ctx.lineTo(-16 - flick, 0); ctx.lineTo(-16, 6); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = "#ff7b3d";
+  ctx.beginPath(); ctx.moveTo(-16, -3.5); ctx.lineTo(-16 - flick*0.6, 0); ctx.lineTo(-16, 3.5); ctx.closePath(); ctx.fill();
+  // sirip
+  ctx.fillStyle = "#e10600";
+  ctx.beginPath(); ctx.moveTo(-14, -8); ctx.lineTo(-22, -18); ctx.lineTo(-6, -10); ctx.closePath(); ctx.fill();
+  ctx.beginPath(); ctx.moveTo(-14, 8); ctx.lineTo(-22, 18); ctx.lineTo(-6, 10); ctx.closePath(); ctx.fill();
+  // badan
+  const g = ctx.createLinearGradient(0, -13, 0, 13);
+  g.addColorStop(0, "#ffffff"); g.addColorStop(1, "#b9c9dd");
+  ctx.fillStyle = g;
+  ctx.beginPath();
+  ctx.moveTo(-17, -11); ctx.quadraticCurveTo(8, -14, 24, 0);
+  ctx.quadraticCurveTo(8, 14, -17, 11); ctx.closePath(); ctx.fill();
+  // hidung merah
+  ctx.fillStyle = "#e10600";
+  ctx.beginPath(); ctx.moveTo(12, -8.5); ctx.quadraticCurveTo(20, -5, 24, 0);
+  ctx.quadraticCurveTo(20, 5, 12, 8.5); ctx.quadraticCurveTo(16, 0, 12, -8.5); ctx.fill();
+  // jendela
+  ctx.fillStyle = "#37c8f5"; ctx.strokeStyle = "#2a5a8a"; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.arc(2, 0, 6.5, 0, 7); ctx.fill(); ctx.stroke();
+  ctx.restore();
+}
+function draw(){
+  ctx.clearRect(0, 0, W, H);
+  // bintang
+  ctx.fillStyle = "rgba(255,255,255,.75)";
+  for(let i=0;i<40;i++) ctx.fillRect((i*67)%W, (i*97)%H, 2, 2);
+  // bulan
+  ctx.fillStyle = "#f4ead2";
+  ctx.beginPath(); ctx.arc(W-52, 54, 24, 0, 7); ctx.fill();
+  ctx.fillStyle = "#0d2c52";
+  ctx.beginPath(); ctx.arc(W-64, 46, 20, 0, 7); ctx.fill();
+  for(const p of S.pipes){
+    drawPipe(p.x, 0, p.gapY, false);
+    drawPipe(p.x, p.gapY + GAP, H - p.gapY - GAP, true);
+  }
+  drawRocket(RX(), S.y || H/2, S.rot);
+  if(S.playing){
+    ctx.fillStyle = "#ffffff"; ctx.font = "800 40px system-ui,sans-serif";
+    ctx.textAlign = "center";
+    ctx.shadowColor = "rgba(0,0,0,.5)"; ctx.shadowBlur = 6;
+    ctx.fillText(S.score, W/2, 58);
+    ctx.shadowBlur = 0;
+  }
+}
+cv.addEventListener("pointerdown", e => { e.preventDefault(); audio(); flap(); });
+$("overlay").addEventListener("pointerdown", e => { if(e.target.id !== "start") e.preventDefault(); });
+addEventListener("keydown", e => {
+  if(e.code === "Space" || e.key === "ArrowUp"){
+    e.preventDefault(); audio();
+    if(S.playing) flap(); else start();
+  }
+});
+$("start").addEventListener("click", () => { audio(); start(); });
+$("lang").addEventListener("click", () => {
+  lang = lang === "id" ? "en" : "id";
+  localStorage.setItem("fr-lang", lang); applyLang();
+});
+$("mute").addEventListener("click", () => {
+  muted = !muted;
+  localStorage.setItem("fr-muted", muted ? "1" : "0");
+  $("mute").textContent = muted ? "🔇" : "🔊";
+  if(!muted){ audio(); sfx.start(); }
+});
+resize(); S.y = H/2; applyLang(); draw();
+</script>
+</body>
+</html>
